@@ -20,6 +20,7 @@
 
 #include "ParallelImageProcessing.h"
 
+#include <functional>
 #include <algorithm>
 
 #include <QtGlobal>
@@ -63,7 +64,17 @@ QImage HorizontalStripes::makeStripe(const QImage& original, int scanline, int s
 		return stripe;
 	};
 	
-	auto const delegate = original.colorCount() == 0 ? without_color_table : with_color_table;
+	std::function<QImage(const QImage&, int, int)> delegate;
+
+	if (original.colorCount() == 0)
+	{
+		delegate = without_color_table;
+	}
+	else
+	{
+		delegate = with_color_table;
+	}
+
 	return delegate(original, scanline, stripe_height);
 }
 

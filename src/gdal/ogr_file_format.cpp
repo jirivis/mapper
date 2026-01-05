@@ -86,8 +86,8 @@
 
 namespace OpenOrienteering {
 
-namespace {
-	
+	namespace {
+			
 	void applyPenWidth(OGRStyleToolH tool, LineSymbol* line_symbol)
 	{
 		int is_null;
@@ -607,7 +607,14 @@ namespace {
 	
 }  // namespace
 
-
+// --- HELPER FUNKCE ---
+static void setSymbolNumber(Symbol* s, const QString& code) {
+	if (!s) return;
+	QStringList parts = code.split(QLatin1Char('.'));
+	if (parts.size() >= 1) s->setNumberComponent(0, parts[0].toInt());
+	if (parts.size() >= 2) s->setNumberComponent(1, parts[1].toInt());
+	else s->setNumberComponent(1, 0);
+}
 
 // ### OgrFileImportFormat ###
 
@@ -1041,15 +1048,15 @@ void OgrFileImport::importStyles(OGRDataSourceH data_source)
 void OgrFileImport::importLayer(MapPart* map_part, OGRLayerH layer)
 {
 	FILEFORMAT_ASSERT(map_part);
-	
+
 	auto feature_definition = OGR_L_GetLayerDefn(layer);
-	
+
 	std::unique_ptr<Clipping> clipping;
 	if (clip_layers && OGR_L_TestCapability(layer, OLCFastGetExtent))
 	{
 		clipping = getLayerClipping(layer);
 	}
-	
+
 	OGR_L_ResetReading(layer);
 	while (auto feature = ogr::unique_feature(OGR_L_GetNextFeature(layer)))
 	{
@@ -1059,7 +1066,9 @@ void OgrFileImport::importLayer(MapPart* map_part, OGRLayerH layer)
 			++empty_geometries;
 			continue;
 		}
-				
+
+		// --- ZDE JE TEN FIX PRO KØIVKY (CurvePolygon -> Polygon) ---
+		// Bez tohoto se køivky nenaètou!
 		if (OGR_G_HasCurveGeometry(geometry, 1)) {
 			OGRGeometryH linear_geom = OGR_G_GetLinearGeometry(geometry, 0, nullptr);
 			if (linear_geom) {
@@ -1067,6 +1076,7 @@ void OgrFileImport::importLayer(MapPart* map_part, OGRLayerH layer)
 				geometry = linear_geom;
 			}
 		}
+		// -----------------------------------------------------------
 
 		OGR_G_FlattenTo2D(geometry);
 		importFeature(map_part, feature_definition, feature.get(), geometry, clipping.get());
@@ -1075,37 +1085,267 @@ void OgrFileImport::importLayer(MapPart* map_part, OGRLayerH layer)
 
 void OgrFileImport::importFeature(MapPart* map_part, OGRFeatureDefnH feature_definition, OGRFeatureH feature, OGRGeometryH geometry, const Clipping* clipping)
 {
+	// --- 1. LOKÁLNÍ DEFINICE PRAVIDEL S NÁZVY ---
+	enum TargetType { AUTO = 0, POINT = 1, LINE = 2, AREA = 3 };
+
+	struct DmvsRule {
+		const char* id;
+		const char* symbol;
+		const char* name;
+		TargetType type;
+	};
+
+	static const DmvsRule dmvs_rules[] = {
+		// ID               // KÓD      // JMÉNO (Musí sedìt s mapou)       // TYP
+		{ "010000019201",   "313.0",    "Jáma s vodou",                     POINT },
+		{ "010000020101",   "531.0",    "Výrazný umìlý objekt - køížek",    POINT },
+		{ "010000015401",   "526.0",    "Mohyla, památník, socha, malý pomník nebo hranièní kámen", POINT },
+		{ "010000015901",   "526.0",    "Mohyla, památník, socha, malý pomník nebo hranièní kámen", POINT },
+		{ "010000008301",   "313.0",    "Jáma s vodou",                     POINT },
+		{ "010000008401",   "311.0",    "Studna",                           POINT },
+
+		{ "010000030702",   "501.100",  "Schod nebo okraj zpevnìné plochy", LINE },
+		{ "010000030002",   "501.100",  "Schod nebo okraj zpevnìné plochy", LINE },
+		{ "010000030102",   "501.100",  "Schod nebo okraj zpevnìné plochy", LINE },
+		{ "010000030202",   "513.101",  "Pøekonatelná zeï, neteèkovaná",    LINE },
+		{ "010000019902",   "516.0",    "Prùchozí plot nebo zábradlí",      LINE },
+		{ "010000003902",   "510.0",    "Elektrické vedení, lanovka nebo lyžaøský vlek",        AREA },
+		{ "010000031802",   "516.0",    "Prùchozí plot nebo zábradlí",      LINE },
+		{ "010000031902",   "515.0",    "Nepøekonatelná zeï",               LINE },
+		{ "010000030402",   "501.100",  "Schod nebo okraj zpevnìné plochy", LINE },
+
+		{ "010000001103",   "501.111",    "Zpevnìná plocha, horní, slabý provoz (plocha)",                  AREA },
+		{ "010000001105",   "501.100",  "Schod nebo okraj zpevnìné plochy", LINE },
+		{ "010000000103",   "521.0",    "Budova",               AREA },
+		{ "010000015403",   "521.0",    "Budova",               AREA },
+		{ "010000015903",   "521.0",    "Budova",               AREA },
+		{ "010000018903",   "520.1",    "Oblast se zákazem vstupu (plocha)",                      AREA },
+		{ "010000015703",   "520.1",    "Oblast se zákazem vstupu (plocha)",                      AREA },
+		{ "010000015203",   "501.111",    "Zpevnìná plocha, horní, slabý provoz (plocha)",                  AREA },
+		{ "010000015205",   "501.100",  "Schod nebo okraj zpevnìné plochy", LINE },
+		{ "010000031403",   "522.0",    "Zastøešení",                       AREA },
+		{ "010000017703",   "521.0",    "Budova",               AREA },
+		{ "010000018303",   "521.0",    "Budova",               AREA },
+		{ "010000017303",   "501.111",    "Zpevnìná plocha, horní, slabý provoz (plocha)",                  AREA },
+		{ "010000017305",   "516.0",    "Prùchozí plot nebo zábradlí",                             LINE },
+		{ "010000016603",   "501.111",    "Zpevnìná plocha, horní, slabý provoz (plocha)",                  AREA },
+		{ "010000016605",   "501.100",  "Schod nebo okraj zpevnìné plochy", LINE },
+		{ "010000017903",   "521.0",    "Budova",               AREA },
+		{ "010000018703",   "501.111",    "Zpevnìná plocha, horní, slabý provoz (plocha)",                  AREA },
+		{ "010000018705",   "501.100",  "Schod nebo okraj zpevnìné plochy", LINE },
+		{ "010000017503",   "501.111",    "Zpevnìná plocha, horní, slabý provoz (plocha)",                  AREA },
+		{ "010000017505",   "501.100",  "Schod nebo okraj zpevnìné plochy", LINE },
+
+		{ "010000018103",   "301.0",    "Nepøekonatelné vodní tìleso (plocha s bøehovou èárou)",                     AREA },
+		{ "010000031503",   "522.0",    "Zastøešení",                       AREA },
+		{ "010000000903",   "501.111",    "Zpevnìná plocha, horní, slabý provoz (plocha)",                  AREA },
+		{ "010000000905",   "501.100",  "Schod nebo okraj zpevnìné plochy", LINE },
+
+		{ "010000001503",   "401.0",    "Otevøený prostor",                 AREA },
+		{ "010000001303",   "401.0",    "Otevøený prostor",                 AREA },
+
+		{ "010000000703",   "501.111",    "Zpevnìná plocha, horní, slabý provoz (plocha)",                  AREA },
+		{ "010000005503",   "501.111",    "Zpevnìná plocha, horní, slabý provoz (plocha)",                  AREA },
+		{ "010000005505",   "501.100",  "Schod nebo okraj zpevnìné plochy", LINE },
+		{ "010000007003",   "501.111",    "Zpevnìná plocha, horní, slabý provoz (plocha)",                  AREA },
+		{ "010000005803",   "501.111",    "Zpevnìná plocha, horní, slabý provoz (plocha)",                  AREA },
+		{ "010000001703",   "501.111",    "Zpevnìná plocha, horní, slabý provoz (plocha)",                  AREA },
+		{ "010000001705",   "501.100",  "Schod nebo okraj zpevnìné plochy", LINE },
+		{ "010000005303",   "501.111",    "Zpevnìná plocha, horní, slabý provoz (plocha)",                  AREA },
+		{ "010000005305",   "501.100",  "Schod nebo okraj zpevnìné plochy", LINE },
+		{ "010000000503",   "501.111",    "Zpevnìná plocha, horní, slabý provoz (plocha)",                  AREA },
+		{ "010000000505",   "501.100",  "Schod nebo okraj zpevnìné plochy", LINE },
+		{ "010000032003",   "501.111",    "Zpevnìná plocha, horní, slabý provoz (plocha)",                  AREA },
+		{ "010000032005",   "501.100",  "Schod nebo okraj zpevnìné plochy", LINE },
+
+		{ "010000002405",   "509.200",  "Tramvaj",                     LINE },
+		{ "010000031203",   "401.0",    "Otevøený prostor",                 AREA },
+		{ "010000008703",   "302.0",    "Mìlké vodní tìleso (plocha & bøehová èára)",                           AREA },
+		{ "010000007203",   "301.0",    "Nepøekonatelné vodní tìleso (plocha s bøehovou èárou)",                     AREA },
+		{ "010000033205",   "501.100",  "Schod nebo okraj zpevnìné plochy", LINE },
+		{ "010000033003",   "301.0",    "Nepøekonatelné vodní tìleso (plocha s bøehovou èárou)",                             AREA },
+
+		{ "010000014003",   "709.0",    "Nepøístupná oblast",               AREA },
+		{ "010000014603",   "709.0",    "Nepøístupná oblast",               AREA },
+		{ "010000014203",   "404.0",    "Divoký otevøený prostor s rozptýlenými stromy",                 AREA },
+		{ "010000014403",   "404.0",    "Divoký otevøený prostor s rozptýlenými stromy",                 AREA },
+		{ "010000020503",   "301.0",    "Nepøekonatelné vodní tìleso (plocha s bøehovou èárou)",                             AREA },
+		{ "010000020303",   "301.0",    "Nepøekonatelné vodní tìleso (plocha s bøehovou èárou)",                             AREA },
+		{ "010000020903",   "520.1",    "Oblast se zákazem vstupu (plocha)",                      AREA },
+		{ "010000020703",   "412.0",    "Obdìlávaná pùda",                            AREA },
+		{ "010000020705",   "415.0",    "Zøetelná hranice obdìlávané pùdy",                 LINE },
+		{ "010000021103",   "405.0",    "Les",                              AREA },
+		{ "010000021503",   "401.0",    "Otevøený prostor",                 AREA },
+		{ "010000021303",   "403.0",    "Divoký otevøený prostor",     AREA },
+		{ "010000005103",   "401.0",    "Otevøený prostor",                 AREA }
+	};
+
+	static const char* const ignored_ids[] = {
+		"010000021801", "010000021901", "010000022001", "010000017504", "010000016304",
+		"010000016604", "010000016804", "010000017304", "010000017704", "010000017904",
+		"010000018104", "010000018304", "010000018904", "010000019304", "010000019704",
+		"010000018704", "010000015404", "010000015904", "010000015204", "010000015704",
+		"010000031404", "010000031504", "010000033804", "010000000104", "010000021304",
+		"010000020704", "010000020904", "010000021104", "010000021504", "010000018601",
+		"010000019101", "010000020001", "010000006801", "010000000704", "010000000904",
+		"010000000504", "010000001504", "010000001104", "010000001304", "010000001704",
+		"010000032004", "010000005304", "010000005104", "010000005504", "010000005804",
+		"010000006004", "010000006204", "010000006404", "010000006604", "010000007004",
+		"010000002404", "010000002804", "010000003504", "010000031204", "010000007204",
+		"010000033104", "010000033204", "010000033304", "010000033004", "010000007604",
+		"010000007804", "010000008004", "010000008504", "010000008505", "010000008704", "010000007601",
+		"010000014004", "010000014204", "010000014404", "010000014604", "010000020304",
+		"010000020504", "010000012401", "010000012404", "010000011604", "010000011601",
+		"010000012202", "010000029902", "010000031002", "010000030902", "010000016202",
+		"010000016502", "010000016802", "010000018502", "010000019502", "010000020202",
+		"010000032302", "010000030602", "010000008502", "010000030502", "010000030802",
+		"010000021702", "010000010002", "010000037102", "010000037002", "010000011002",
+		"010000011402", "010000012403", "010000012405", "010000000105", "010000015405",
+		"010000019303", "010000019305", "010000015905", "010000018905", "010000015705",
+		"010000031405", "010000017705", "010000016803", "010000016805", "010000018305",
+		"010000016303", "010000016305", "010000019703", "010000019705", "010000017905",
+		"010000018105", "010000031505", "010000033803", "010000033805", "010000000705",
+		"010000007005", "010000005805", "010000006403", "010000006405", "010000006003",
+		"010000006005", "010000002803", "010000002805", "010000006603", "010000006605",
+		"010000006203", "010000006205", "010000005105", "010000003503", "010000011605",
+		"010000003505", "010000002403", "010000031205", "010000033103", "010000033105",
+		"010000008003", "010000008005", "010000008503", "010000008505", "010000007603",
+		"010000007605", "010000007803", "010000007805", "010000008705", "010000007205",
+		"010000033203", "010000033303", "010000033305", "010000033005", "010000014005",
+		"010000014605", "010000014205", "010000014405", "010000020505", "010000020305",
+		"010000020905", "010000021105", "010000021505", "010000021305", "010000011603",
+		"rozsah"
+	};
+
 	auto new_srs = OGR_G_GetSpatialReference(geometry);
-	if (!setSRS(new_srs))
-		return;
-	
-	if (new_srs)
-	{
+	if (!setSRS(new_srs)) return;
+
+	if (new_srs) {
 		auto error = OGR_G_Transform(geometry, data_transform.get());
-		if (error)
-		{
-			++failed_transformation;
+		if (error) { ++failed_transformation; return; }
+	}
+
+	auto objects = importGeometry(feature, geometry);
+
+	const char* raw_layer_name = OGR_FD_GetName(feature_definition);
+	QString clean_id = QString::fromLatin1("unknown");
+	if (raw_layer_name) {
+		QString full_name = QString::fromUtf8(raw_layer_name);
+		int hashPos = full_name.lastIndexOf(QLatin1Char('#'));
+		if (hashPos != -1) {
+			clean_id = full_name.mid(hashPos + 1).trimmed();
+			int underscorePos = clean_id.indexOf(QLatin1Char('_'));
+			if (underscorePos != -1) clean_id = clean_id.left(underscorePos);
+		}
+		else {
+			clean_id = full_name;
+		}
+	}
+
+	for (const auto* ignored : ignored_ids) {
+		if (clean_id == QLatin1String(ignored)) {
+			for (auto* obj : objects) delete obj;
 			return;
 		}
 	}
-	
-	auto objects = importGeometry(feature, geometry);
-	auto const tags = importFields(feature_definition, feature);
-	
-	if (driverName() == "LIBKML")
-	{
-		handleKmlOverlayIcon(objects, tags);
-	}
-	
-	if (clipping)
-	{
+
+	if (clipping) {
 		auto clipped_objects = clipping->process(objects);
 		objects = std::move(clipped_objects);
 	}
-	
-	for (auto* object : objects)
-	{
+
+	const char* wanted_symbol_code = nullptr;
+	const char* wanted_symbol_name = nullptr;
+	TargetType target_type = AUTO;
+
+	for (const auto& rule : dmvs_rules) {
+		if (clean_id == QLatin1String(rule.id)) {
+			wanted_symbol_code = rule.symbol;
+			wanted_symbol_name = rule.name;
+			target_type = rule.type;
+			break;
+		}
+	}
+
+	Symbol* target_symbol = nullptr;
+	QString debug_msg = QString::fromLatin1("ID: ") + clean_id;
+
+	if (wanted_symbol_code && !objects.empty()) {
+		QString code = QLatin1String(wanted_symbol_code);
+		debug_msg += QString::fromLatin1(" | Target: ") + code;
+
+		if (this->map) {
+			for (int i = 0; i < this->map->getNumSymbols(); ++i) {
+				Symbol* s = this->map->getSymbol(i);
+				if (!s) continue;
+
+				QString sNum = s->getNumberAsString();
+				bool ok1, ok2;
+				double n1 = sNum.toDouble(&ok1);
+				double n2 = code.toDouble(&ok2);
+
+				if (sNum == code || (ok1 && ok2 && qAbs(n1 - n2) < 0.00001)) {
+					target_symbol = s;
+					break;
+				}
+			}
+
+			if (!target_symbol) {
+				Object* sample = objects[0];
+				std::unique_ptr<Symbol> new_symbol;
+
+				if (target_type == LINE) {
+					new_symbol = duplicate<LineSymbol>(*default_line_symbol);
+				}
+				else if (target_type == AREA) {
+					new_symbol = duplicate<AreaSymbol>(*default_area_symbol);
+				}
+				else if (target_type == POINT) {
+					new_symbol = duplicate<PointSymbol>(*default_point_symbol);
+				}
+				else {
+					if (sample->getType() == Object::Point) new_symbol = duplicate<PointSymbol>(*default_point_symbol);
+					else if (sample->getType() == Object::Path) {
+						if (sample->getSymbol() && sample->getSymbol()->getType() == Symbol::Area)
+							new_symbol = duplicate<AreaSymbol>(*default_area_symbol);
+						else
+							new_symbol = duplicate<LineSymbol>(*default_line_symbol);
+					}
+					else if (sample->getType() == Object::Text) new_symbol = duplicate<TextSymbol>(*default_text_symbol);
+				}
+
+				if (new_symbol) {
+					setSymbolNumber(new_symbol.get(), code);
+
+					// !!! ZDE JE TA ZMÌNA PRO ÈEŠTINU !!!
+					// Používáme fromLocal8Bit, aby se "Zeï" nezmìnila na klikyháky.
+					if (wanted_symbol_name) {
+						new_symbol->setName(QString::fromLocal8Bit(wanted_symbol_name));
+					}
+					else {
+						new_symbol->setName(code);
+					}
+
+					target_symbol = new_symbol.get();
+					this->map->addSymbol(new_symbol.release(), this->map->getNumSymbols());
+					debug_msg += QString::fromLatin1(" | Created new symbol!");
+				}
+			}
+		}
+	}
+
+	OpenOrienteering::KeyValue debug_tag;
+	debug_tag.key = QString::fromLatin1("import_debug");
+	debug_tag.value = debug_msg;
+
+	auto tags = importFields(feature_definition, feature);
+	tags.push_back(debug_tag);
+
+	if (driverName() == "LIBKML") handleKmlOverlayIcon(objects, tags);
+
+	for (auto* object : objects) {
 		object->setTags(tags);
+		if (target_symbol) object->setSymbol(target_symbol, false);
 		map_part->addObject(object);
 	}
 }
@@ -2197,7 +2437,6 @@ void OgrFileExport::setupQuirks(GDALDriverH po_driver)
 	    { "DGNv8",         GeorefOptional },
 	    { "DWG",           GeorefOptional },
 	    { "DXF",           OgrQuirks() | GeorefOptional | SingleLayer | UseLayerField },
-	    { "GeoJSON",       SingleLayer },
 	    { "Geomedia",      GeorefOptional },
 	    { "GPX",           NeedsWgs84 },
 	    { "INGRES",        GeorefOptional },
