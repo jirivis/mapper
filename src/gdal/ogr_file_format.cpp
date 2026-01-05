@@ -1341,6 +1341,13 @@ void OgrFileImport::importFeature(MapPart* map_part, OGRFeatureDefnH feature_def
 	auto tags = importFields(feature_definition, feature);
 	tags.push_back(debug_tag);
 
+	if (raw_layer_name) {
+		OpenOrienteering::KeyValue layer_tag;
+		layer_tag.key = QString::fromLatin1("source_layer");  
+		layer_tag.value = QString::fromUtf8(raw_layer_name);  
+		tags.push_back(layer_tag);
+	}
+
 	if (driverName() == "LIBKML") handleKmlOverlayIcon(objects, tags);
 
 	for (auto* object : objects) {
